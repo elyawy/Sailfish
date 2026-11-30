@@ -376,7 +376,7 @@ private:
 			}
 			size_t pos = 0;
 			for (int blockSize : _outBuf) {
-				if (blockSize < 0) outputString.append(-blockSize, '-');
+				if (blockSize < 0) outputString.append((-blockSize) * charLen, '-');
 				else { outputString.append(_nonGapChars, pos, blockSize * charLen); pos += blockSize * charLen; }
 			}
 		} else {
