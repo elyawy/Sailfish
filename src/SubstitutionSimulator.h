@@ -262,7 +262,6 @@ private:
 	}
 
 	void mutateEntireSeq(SimSequence& currentSequence, const MDOUBLE& branchLength) {
-		const int nodeId = currentSequence.id();
 		auto& rateCategories = (*_rateCategories);
 		
 		std::optional<BranchTransitionProbabilities<AlphabetSize>> localPijt;
@@ -276,113 +275,62 @@ private:
 		}
 		const BranchTransitionProbabilities<AlphabetSize>& cachedPijt = *pijtPtr;		
 		
-		size_t actualRowInMSA = _idToRowInMSA[nodeId];
-		// every node has a row in the MSA, so gap sites are skipped
-		if (_msaPtr != nullptr) {
-			if (_blockBufRow != actualRowInMSA) { _msaPtr->fillRow(actualRowInMSA, _blockBuf); _blockBufRow = actualRowInMSA; }
-			const std::vector<int>& gapStructure = _blockBuf;
-			
-			size_t site = 0;
-			_lengthOfCurrentSequence = 0;
-			for (int blockSize : gapStructure) {
-				if (blockSize < 0) {
-					// Gap block - skip these sites
-					site += (-blockSize);
-					continue;
-				}
-				// Non-gap block - mutate these sites
-				for (int i = 0; i < blockSize; ++i, ++site) {
-					ALPHACHAR parentChar = currentSequence[site];
-					auto &Pijt = cachedPijt.getDistribution(rateCategories[site], parentChar);
-					ALPHACHAR nextChar = Pijt.drawSample(_rng) - 1;
-					currentSequence[site] = nextChar;
-				}
-				_lengthOfCurrentSequence += (blockSize);
-			}
-		} else {
-			// Normal mode - mutate all sites
-			_lengthOfCurrentSequence = currentSequence.seqLen();
-			for (size_t site = 0; site < currentSequence.seqLen(); ++site) {
-				ALPHACHAR parentChar = currentSequence[site];
-				auto &Pijt = cachedPijt.getDistribution(rateCategories[site], parentChar);
-				ALPHACHAR nextChar = Pijt.drawSample(_rng) - 1;
-				currentSequence[site] = nextChar;
-			}
+		forEachSite(currentSequence, [&](size_t site) {
+			ALPHACHAR parentChar = currentSequence[site];
+			auto &Pijt = cachedPijt.getDistribution(rateCategories[site], parentChar);
+			ALPHACHAR nextChar = Pijt.drawSample(_rng) - 1;
+			currentSequence[site] = nextChar;
+		});
+	}
+
+
+
+	// Calls action(site) for every site that is present in this sequence (all sites if there is no MSA).
+	template<typename Action>
+	void forEachSite(const SimSequence& sequence, Action&& action) {
+		if (_msaPtr == nullptr) {
+			for (size_t site = 0; site < sequence.seqLen(); ++site) action(site);
+			return;
+		}
+		const size_t row = _idToRowInMSA[sequence.id()];
+		if (_blockBufRow != row) { _msaPtr->fillRow(row, _blockBuf); _blockBufRow = row; }
+		size_t site = 0;
+		for (int blockSize : _blockBuf) {
+			if (blockSize < 0) { site += (-blockSize); continue; }   // gap block
+			for (int i = 0; i < blockSize; ++i) action(site++);
 		}
 	}
 
+	// The characters of the present sites, without gaps.
+	void collectCharacters(const SimSequence& sequence, std::string& characters) {
+		characters.clear();
+		forEachSite(sequence, [&](size_t site) { characters += _charLookup[sequence[site]]; });
+	}
 
 	void saveSequence(const SimSequence &currentSequence) {
 		if (_finalMsaPath.size() > 0) {
 			saveSequenceToDisk(currentSequence);
 			return;
 		}
-		// SparseSequence sparseSeq(_lengthOfCurrentSequence, '\0');
-		SparseSequence sparseSeq;
-		constexpr size_t charLen = (AlphabetSize <= 20) ? 1 : 3;
-		sparseSeq.reserve(_lengthOfCurrentSequence * charLen);
-
-		// populate the sparse sequence with only non-gap characters
-		// using the aligned sequence map if available to determine where the gaps are
-		if (_msaPtr != nullptr) {
-			size_t actualRowInMSA = _idToRowInMSA[currentSequence.id()];
-			if (_blockBufRow != actualRowInMSA) { _msaPtr->fillRow(actualRowInMSA, _blockBuf); _blockBufRow = actualRowInMSA; }
-			const std::vector<int>& gapStructure = _blockBuf;
-			size_t site = 0;
-			size_t writePos = 0;
-			for (int blockSize : gapStructure) {
-				if (blockSize < 0) {
-					// Gap block - skip these sites
-					site += (-blockSize);
-				} else {
-					// Non-gap block - add these characters to the sparse sequence
-					for (int i = 0; i < blockSize; ++i, ++site) {
-						// ALPHACHAR currentChar = currentSequence[site];
-						// sparseSeq[writePos++] = _charLookup[currentSequence[site]];
-						sparseSeq += _charLookup[currentSequence[site]];
-					}
-				}
-			}
-		} else {
-			for (size_t site = 0; site < currentSequence.seqLen(); ++site) {
-				sparseSeq += (_charLookup[currentSequence[site]]);
-			}
-		}
-		_simulatedSequences->push_back(std::move(sparseSeq));
+		collectCharacters(currentSequence, _characters);
+		_simulatedSequences->push_back(_characters);   // copy, so no spare capacity is kept
 	}
 
 	void saveSequenceToDisk(const SimSequence &currentSequence) {
-		const int nodeId = currentSequence.id();
-		size_t actualRowInMSA = _idToRowInMSA[nodeId];
-
-		// reserve a string of the appropriate length.
-		std::string outputString;
 		constexpr size_t charLen = (AlphabetSize <= 20) ? 1 : 3;
-		outputString.reserve(currentSequence.name().length() + (_lengthOfCurrentSequence * charLen) + 5);
-		
-		
-		outputString += ">" + currentSequence.name() + "\n";
-		
-		// Get gap structure for this sequence
+		collectCharacters(currentSequence, _characters);
+
+		std::string outputString = ">" + currentSequence.name() + "\n";
 		if (_msaPtr != nullptr) {
-			// characters are indexed in simulation coordinates, the layout (gaps) is in output coordinates.
-			if (_blockBufRow != actualRowInMSA) { _msaPtr->fillRow(actualRowInMSA, _blockBuf); _blockBufRow = actualRowInMSA; }
-			_msaPtr->fillRow(actualRowInMSA, _outBuf, true);
-			_nonGapChars.clear();
-			size_t site = 0;
-			for (int blockSize : _blockBuf) {
-				if (blockSize < 0) { site += (-blockSize); continue; }
-				for (int i = 0; i < blockSize; ++i) _nonGapChars += _charLookup[currentSequence[site++]];
-			}
+			// lay the characters out in output columns, filling in the gaps
+			_msaPtr->fillRow(_idToRowInMSA[currentSequence.id()], _outBuf, true);
 			size_t pos = 0;
 			for (int blockSize : _outBuf) {
 				if (blockSize < 0) outputString.append((-blockSize) * charLen, '-');
-				else { outputString.append(_nonGapChars, pos, blockSize * charLen); pos += blockSize * charLen; }
+				else { outputString.append(_characters, pos, blockSize * charLen); pos += blockSize * charLen; }
 			}
 		} else {
-			for (size_t site = 0; site < currentSequence.seqLen(); ++site) {
-				outputString += _charLookup[currentSequence[site]];
-			}
+			outputString += _characters;
 		}
 		outputString += "\n";
 		_outputFile << outputString;
@@ -440,8 +388,7 @@ private:
 	MSA<RngType>* _msaPtr = nullptr;
 	std::vector<int> _blockBuf; size_t _blockBufRow = SIZE_MAX;
 	std::vector<int> _outBuf; // output-coordinate row (disk path)
-	std::string _nonGapChars;
-	size_t _lengthOfCurrentSequence = 0;
+	std::string _characters; // reused buffer
 	bool _cacheBranchProbs;
 	std::vector<std::optional<BranchTransitionProbabilities<AlphabetSize>>> _branchCache;
 	std::unordered_map<double, size_t> _branchtoCacheIndex;
