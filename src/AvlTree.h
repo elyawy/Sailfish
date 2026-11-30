@@ -518,11 +518,13 @@ public:
         // it recursively
 
         size_type next_block_index = this->get_next_block(block_index);
+        key_type next_key = next_block_index != INVALID_IDX ? key_[next_block_index] : key_type();
 
         size_t updated_size = original_size - position;
         is_valid = this->remove_block(block_index, position, updated_size);
 
         if (next_block_index != INVALID_IDX) {
+          next_block_index = find(next_key).idx_;
           is_valid = this->remove_block(next_block_index, 0, event_size - updated_size) && is_valid; // it this correct?
         }
     }
