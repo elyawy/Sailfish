@@ -3,6 +3,7 @@
 
 
 #include <stddef.h>
+#include <cstdint>
 #include <algorithm>
 #include <iostream>
 #include <vector>
@@ -18,7 +19,7 @@
 
 
 struct CompressedSequence {
-    std::vector<std::pair<size_t, size_t>> runs; // (start_position, length)
+    std::vector<std::pair<uint32_t, uint32_t>> runs; // (start_position, length)
     size_t uncompressedSize = 0;
 };
 
@@ -50,9 +51,9 @@ public:
         if (length == 0) return;
         auto& runs = _sequence.runs;
         if (!runs.empty() && runs.back().first + runs.back().second == start) {
-            runs.back().second += length;
+            runs.back().second += static_cast<uint32_t>(length);
         } else {
-            runs.push_back({start, length});
+            runs.push_back({static_cast<uint32_t>(start), static_cast<uint32_t>(length)});
         }
         _sequence.uncompressedSize += length;
     }
