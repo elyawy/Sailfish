@@ -20,27 +20,25 @@ public:
     // Phase 2 (output): overwritten by setAbsolutePositions() to hold absolute MSA index
     // High bits encode flags — safe because biological positions never approach 2^56
     //
-    //  bit 63     : COLUMN_BIT  — this site appears in the MSA
+    //  bit 63     : OUTPUT_BIT  — this site appears in at least one written row
     //  bits 55-62 : RATE_BITS   — rate category (0-255)
-    //  bit  54    : LEAF_BIT    — this site is present in at least one leaf (only tracked in leaves-only-output mode)
-    //  bits  0-53 : position / absolutePosition
+    //  bits  0-54 : position / absolutePosition
 
         uint64_t _data = 0;
 
-        static constexpr uint64_t COLUMN_BIT = uint64_t(1) << 63;
+        static constexpr uint64_t OUTPUT_BIT = uint64_t(1) << 63;
         static constexpr uint64_t RATE_SHIFT = 55;
         static constexpr uint64_t RATE_MASK  = uint64_t(0xFF) << 55;
-        static constexpr uint64_t LEAF_BIT   = uint64_t(1) << 54;
-        static constexpr uint64_t POS_MASK   = ~(COLUMN_BIT | RATE_MASK | LEAF_BIT);
+        static constexpr uint64_t POS_MASK   = ~(OUTPUT_BIT | RATE_MASK);
 
         // Constructors
         columnContainer() = default;
         explicit columnContainer(uint64_t pos)
             : _data(pos & POS_MASK) {}
-        columnContainer(uint64_t pos, uint8_t rate, bool isCol)
+        columnContainer(uint64_t pos, uint8_t rate, bool isOut)
             : _data((pos & POS_MASK)
                 | (uint64_t(rate) << RATE_SHIFT)
-                | (isCol ? COLUMN_BIT : 0)) {}
+                | (isOut ? OUTPUT_BIT : 0)) {}
 
         // Position accessors — valid meaning changes after setAbsolutePositions()
         uint64_t position()         const { return _data & POS_MASK; }
@@ -49,11 +47,9 @@ public:
         // absolutePosition is an alias for position() post-setAbsolutePositions()
         uint64_t absolutePosition() const { return _data & POS_MASK; }
 
-        // isColumn flag
-        bool isColumn()           const { return _data & COLUMN_BIT; }
-        void setColumn()                { _data |= COLUMN_BIT; }
-        bool isLeafRef()          const { return _data & LEAF_BIT; }
-        void setLeafRef()               { _data |= LEAF_BIT; }
+        // isOutput flag
+        bool isOutput()           const { return _data & OUTPUT_BIT; }
+        void setOutput()                { _data |= OUTPUT_BIT; }
 
         // Rate category (if enabled)
         uint8_t rateCategory()    const { return (_data & RATE_MASK) >> RATE_SHIFT; }
@@ -69,8 +65,7 @@ private:
     std::vector<typename SequenceType::iterator> _positionToIterator;
     size_t _nextSiteCounter;
     size_t _leafNum;
-    size_t _numSequences;
-    size_t _msaSeqLength;
+    size_t _outputLength;
     size_t _originalSequenceSize;
 
     BlockTreeType _blocks;
@@ -85,10 +80,8 @@ public:
          _rateCategorySampler(simContext.getCategorySampler())
          {
         _originalSequenceSize = sequenceSize;
-        _msaSeqLength = 0;
+        _outputLength = 0;
         _leafNum = 0;
-        _numSequences = simContext.getNumberOfNodesToSave();
-        _trackLeaves = simContext.getOutputLeavesOnly();
         _positionToIterator.resize(sequenceSize + 1);
 
         for (size_t i = 1; i <= sequenceSize; ++i) {
@@ -99,42 +92,35 @@ public:
         _nextSiteCounter = sequenceSize + 1;
     }
 
-    void referencePosition(typename SequenceType::iterator position, bool isLeaf = false) {
-        // if (position->position == 0) return;
-        if (!(*position).isColumn()) {
-            (*position).setColumn();
-            ++_msaSeqLength;
-        }
-        if (isLeaf && !(*position).isLeafRef()) {
-            (*position).setLeafRef();
-            ++_leafMsaSeqLength;
+    // mark a site as present in a written row
+    void referencePosition(typename SequenceType::iterator position) {
+        if (!(*position).isOutput()) {
+            (*position).setOutput();
+            ++_outputLength;
         }
     }
 
     // PROTOTYPE: flat lookup position-id -> absolute MSA column (filled in setAbsolutePositions)
     std::vector<uint32_t> _absByPos;
     const std::vector<uint32_t>& getAbsByPos() const { return _absByPos; }
-    // Leaves-only output: position-id -> output column (columns absent from all leaves are dropped). Filled only if leaf tracking is on.
+    // position-id -> output column (columns absent from all written rows are dropped)
     std::vector<uint32_t> _outByPos;
-    size_t _leafMsaSeqLength = 0;
-    bool _trackLeaves = false;
     const std::vector<uint32_t>& getOutByPos() const { return _outByPos; }
-    size_t getOutputSequenceLength() const { return _leafMsaSeqLength; }
+    size_t getOutputSequenceLength() const { return _outputLength; }
 
     std::vector<size_t> setAbsolutePositions() {
         if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
-            _msaRateCategories = std::make_shared<std::vector<uint8_t>>(_msaSeqLength);
+            _msaRateCategories = std::make_shared<std::vector<uint8_t>>(_sequence.size());
         }
         std::vector<size_t> rootPositions(_originalSequenceSize, SIZE_MAX);
         _absByPos.assign(_positionToIterator.size() + 1, UINT32_MAX);
-        if (_trackLeaves) _outByPos.assign(_positionToIterator.size() + 1, UINT32_MAX);
+        _outByPos.assign(_positionToIterator.size() + 1, UINT32_MAX);
         size_t i = 0, kept = 0;
         for (auto &column: _sequence) {
-            if (!column.isColumn()) continue;
             // column.absolutePosition = i;
             size_t currentPosition = column.position();
             _absByPos[currentPosition] = (uint32_t)i;
-            if (_trackLeaves && column.isLeafRef()) _outByPos[currentPosition] = (uint32_t)kept++;
+            if (column.isOutput()) _outByPos[currentPosition] = (uint32_t)kept++;
             column.setPosition(i);
             if (currentPosition <= _originalSequenceSize) {
                 rootPositions[currentPosition - 1] = i;
@@ -148,16 +134,15 @@ public:
         return rootPositions;
     }
 
-    typename SequenceType::iterator insertItemAtPosition(typename SequenceType::iterator position, size_t item, bool isToSave, bool isLeaf = false) {
+    typename SequenceType::iterator insertItemAtPosition(typename SequenceType::iterator position, size_t item, bool isOutput) {
         // std::cout << "INSERT POS: " << *position << " " << item << "\n";
         // printSequence();
         // columnContainer newColumn = {item, std::numeric_limits<size_t>::max(), false};
         columnContainer newColumn(item);
 
-        if (isToSave) {
-            newColumn.setColumn();
-            ++_msaSeqLength;
-            if (isLeaf) { newColumn.setLeafRef(); ++_leafMsaSeqLength; }
+        if (isOutput) {
+            newColumn.setOutput();
+            ++_outputLength;
         }
         auto inserted_iterator = _sequence.insert(position ,newColumn);
         _positionToIterator.push_back(inserted_iterator);
@@ -197,12 +182,9 @@ public:
         return leafToReturn;
     }
 
-    size_t getNumSequences() {
-        return _numSequences;
-    }
-
+    // every site belongs to some node, so every site is a column of the full simulation
     size_t getMsaSequenceLength() {
-        return _msaSeqLength;
+        return _sequence.size();
     }
 
 

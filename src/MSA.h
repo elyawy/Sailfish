@@ -30,7 +30,7 @@ public:
 
 
     MSA<RngType>(EventMap &eventmap, SimulationContext<RngType> &simContext): 
-        _simContext(simContext),  _numberOfSequences(simContext.getNumberOfNodesToSave()), _msaLength(0) {
+        _simContext(simContext),  _numberOfSequences(0), _msaLength(0) {
 
         tree::nodeP rootNode = simContext.getRootNode();
         const std::vector<bool>& nodesToSave = simContext.getNodesToSave();
@@ -54,15 +54,14 @@ public:
         // Create SuperSequence with the appropriate BlockTree type
         SuperSequence<RngType, BlockTreeType> superSequence(sequenceSize, _simContext);
         
-        const bool trackLeaves = _simContext.getOutputLeavesOnly();
-        Sequence rootSequence(superSequence, nodesToSave[rootNode->id()], trackLeaves && rootNode->isLeaf());
+        Sequence rootSequence(superSequence, nodesToSave[rootNode->id()]);
         rootSequence.initSequence();
 
         std::vector<CompressedSequence> finalSequences;
-        finalSequences.reserve(_numberOfSequences);
+        finalSequences.reserve(nodesToSave.size());
 
         buildMsaRecursively(finalSequences, eventmap, *rootNode, 
-                           superSequence, rootSequence, nodesToSave, trackLeaves);
+                           superSequence, rootSequence, nodesToSave);
         eventmap.clear();
         
         prepareLazyRows(finalSequences, superSequence);
@@ -74,17 +73,17 @@ public:
                              EventMap &eventmap, const tree::TreeNode &parrentNode,
                              SuperSequence<RngType, BlockTreeType> &superSequence,
                              const Sequence<RngType, BlockTreeType>& parentSequence, 
-                             const std::vector<bool>& nodesToSave, bool trackLeaves) {
-        if ((nodesToSave)[parrentNode.id()]) finalSequences.emplace_back(parentSequence.compressed());
+                             const std::vector<bool>& nodesToSave) {
+        finalSequences.emplace_back(parentSequence.compressed());
         if (parrentNode.isLeaf()) return;
 
         for (size_t i = 0; i < parrentNode.getNumberOfSons(); i++) {
             tree::TreeNode* childNode = parrentNode.getSon(i);
-            Sequence currentSequence(superSequence, nodesToSave[childNode->id()], trackLeaves && childNode->isLeaf());
+            Sequence currentSequence(superSequence, nodesToSave[childNode->id()]);
 
             auto events = eventmap.at(childNode->id());
             currentSequence.generateSequence(events, &parentSequence);
-            buildMsaRecursively(finalSequences, eventmap, *childNode, superSequence, currentSequence, nodesToSave, trackLeaves);
+            buildMsaRecursively(finalSequences, eventmap, *childNode, superSequence, currentSequence, nodesToSave);
         }
         
     }
@@ -92,28 +91,24 @@ public:
     // PROTOTYPE: lazy rows. Keep compressed runs + flat position->column array; build a sparse row on demand.
     template<typename BlockTreeType>
     void prepareLazyRows(std::vector<CompressedSequence> &sequences, SuperSequence<RngType, BlockTreeType> &superSeq) {
-        _numberOfSequences = superSeq.getNumSequences();
+        _numberOfSequences = sequences.size();
         _msaLength = superSeq.getMsaSequenceLength();
         _rootPositionsInMsa = superSeq.setAbsolutePositions();
         _perSiterateCategories = superSeq.getMsaRateCategories();
         _absByPos = superSeq.getAbsByPos();
-        if (_simContext.getOutputLeavesOnly()) {
-            _leavesOnlyOutput = true;
-            _outByPos = superSeq.getOutByPos();
-            _outLength = superSeq.getOutputSequenceLength();
-            _outputRows = _simContext.getLeafRows();
-        }
+        _outByPos = superSeq.getOutByPos();
+        _outLength = superSeq.getOutputSequenceLength();
+        _outputRows = _simContext.getOutputRows();
         _lazyRuns = std::move(sequences);
         _lazy = true;
     }
 
     // Build the sparse (run-length) row for `row` into `out` (reused buffer).
-    // trimmed=false: simulation coordinates (full MSA width). trimmed=true: output coordinates (columns that are gap in all leaves removed; leaves-only output mode).
+    // trimmed=false: simulation coordinates (full MSA width). trimmed=true: output coordinates (columns that are gap in all written rows removed).
     void fillRow(size_t row, std::vector<int>& out, bool trimmed = false) const {
         if (!_lazy) { out = _alignedSequenceMap->at(row); return; }
         out.clear();
         const CompressedSequence& cs = _lazyRuns[row];
-        trimmed = trimmed && _leavesOnlyOutput;
         const std::vector<uint32_t>& colByPos = trimmed ? _outByPos : _absByPos;
         const int msaLen = trimmed ? (int)_outLength : (int)_msaLength;
         if (cs.uncompressedSize == 0) { out.push_back(-msaLen); return; }
@@ -141,72 +136,6 @@ public:
         if (totalSize < msaLen) out.push_back(-(msaLen - totalSize));
     }
 
-    template<typename BlockTreeType>
-    void fillMSA(std::vector<CompressedSequence> &sequences, SuperSequence<RngType, BlockTreeType> &superSeq) {
-		_numberOfSequences = superSeq.getNumSequences();
-		_msaLength = superSeq.getMsaSequenceLength();
-		_rootPositionsInMsa = superSeq.setAbsolutePositions();
-        _perSiterateCategories = superSeq.getMsaRateCategories();
-		// create AlignedSequenceMap shared pointer, can be shared with SubstitutionSimulator
-        _alignedSequenceMap = std::make_shared<SparseMSA>();
-        auto & _alignedSequence = *_alignedSequenceMap;
-        _alignedSequence.resize(_numberOfSequences, std::vector<int>());
-
-
-        int totalSize = 0;
-		int currentPosition = 0;
-		int lastPosition = 0;
-		int positionDifference = 0;
-		int cumulatedDifference = 1;
-        
-        const std::vector<uint32_t>& absByPos = superSeq.getAbsByPos();
-        for(size_t i = 0; i < sequences.size(); ++i) {
-            const auto& runs = sequences[i].runs;
-            auto& currentSequence = _alignedSequence[i];
-            // if the sequence is only made up of gaps:
-            if (sequences[i].uncompressedSize == 0) {
-                currentSequence.push_back(-_msaLength);
-                continue;
-            }
-            lastPosition = absByPos[runs[0].first];
-            if (lastPosition > 0) {
-                currentSequence.push_back(-lastPosition);
-                totalSize += lastPosition;
-            }
-
-            for (size_t r = 0; r < runs.size(); ++r) {
-                const size_t start = runs[r].first, len = runs[r].second;
-                for (size_t k = (r == 0 ? 1 : 0); k < len; ++k) {
-                    currentPosition = absByPos[start + k];
-                    positionDifference = currentPosition - lastPosition - 1;
-
-                    if (positionDifference == 0) cumulatedDifference++;
-                    if (positionDifference > 0) {
-                        currentSequence.push_back(cumulatedDifference);
-                        if (i == 0) _seq0NonGapSites += cumulatedDifference;
-                        currentSequence.push_back(-(positionDifference));
-                        totalSize += (cumulatedDifference + positionDifference);
-                        cumulatedDifference = 1;
-                    }
-                    if (totalSize > _msaLength) errorMsg::reportError("sequence lengths mismatch in fillMSA");
-
-                    lastPosition = currentPosition;
-                }
-            }
-			if (cumulatedDifference > 0 && (totalSize != _msaLength)) {
-                currentSequence.push_back(cumulatedDifference);
-                if (i == 0) _seq0NonGapSites += cumulatedDifference; 
-                totalSize += cumulatedDifference;
-            }
-            if (totalSize < _msaLength) currentSequence.push_back(-(_msaLength - totalSize));
-			cumulatedDifference = 1;
-            lastPosition = 0;
-            totalSize = 0;
-			// rowInMSA++;
-        }
-    };
-
-
     void fillSubstitutions(std::shared_ptr<const SparseSequenceContainer> _seqContainer) {
         _substitutions = _seqContainer;
     }
@@ -218,7 +147,7 @@ public:
 
 	MSA<RngType>(size_t msaLength, SimulationContext<RngType> &simContext):
         _simContext(simContext), _msaLength(msaLength), 
-        _numberOfSequences(simContext.getNumberOfNodesToSave()) {
+        _numberOfSequences(simContext.getNodesToSave().size()) {
             // create dummy aligned sequence map without gaps.
             _alignedSequenceMap = std::make_shared<SparseMSA>();
             auto & _alignedSequence = *_alignedSequenceMap;
@@ -226,11 +155,8 @@ public:
             for (size_t i = 0; i < _numberOfSequences; i++) {
                 _alignedSequence[i].push_back(msaLength);
             }
-            if (simContext.getOutputLeavesOnly()) {
-                _leavesOnlyOutput = true;
-                _outputRows = simContext.getLeafRows();
-                _outLength = msaLength; // no indels -> nothing to trim
-            }
+            _outputRows = simContext.getOutputRows();
+            _outLength = msaLength; // no indels -> nothing to trim
         };
 
 	MSA<RngType>(const MSA<RngType> &msa){
@@ -240,11 +166,24 @@ public:
         _alignedSequenceMap = msa._alignedSequenceMap;
 	};
 
-	// Output length (leaves-only output mode drops columns that are gap in all leaves)
-	int getMSAlength() const {return _leavesOnlyOutput ? _outLength : _msaLength;}
+	// Output length (columns that are gap in all written rows are dropped)
+	int getMSAlength() const {return _outLength;}
 	// Length in simulation coordinates: this is what the substitution simulator needs
 	int getSimulationLength() const {return _msaLength;}
-	int getNumberOfSequences() const {return _leavesOnlyOutput ? _outputRows.size() : _numberOfSequences;} 
+	int getNumberOfSequences() const {return _outputRows.size();} 
+
+    // simulation column of every output column
+    std::vector<size_t> getOutputColumns() const {
+        std::vector<size_t> columns(_outLength);
+        if (!_lazy) {
+            for (size_t i = 0; i < _outLength; ++i) columns[i] = i;
+            return columns;
+        }
+        for (size_t id = 0; id < _outByPos.size(); ++id) {
+            if (_outByPos[id] != UINT32_MAX) columns[_outByPos[id]] = _absByPos[id];
+        }
+        return columns;
+    }
 
 	void printMSAInfo() {
 		std::cout << _numberOfSequences << "x" << _numberOfSequences << "\n";
@@ -260,8 +199,8 @@ public:
         msaString.reserve((getMSAlength() * _charLen) + 64);
 
         msaString.append(">");
-        const size_t internalRow = _leavesOnlyOutput ? _outputRows[row] : row; // `row` indexes output rows
-        msaString.append(_simContext.getNodeToSaveNames()[internalRow]);
+        const size_t internalRow = _outputRows[row]; // `row` indexes output rows
+        msaString.append(_simContext.getNodeToSaveNames()[row]);
         msaString.append("\n");
 
         std::string currentSeq;
@@ -324,9 +263,9 @@ public:
         if (_alignedSequenceMap == nullptr) {   // lazy mode: materialize all output rows on request
             const size_t n = getNumberOfSequences();
             auto m = std::make_shared<SparseMSA>(); m->resize(n);
-            for (size_t r = 0; r < n; ++r) fillRow(_leavesOnlyOutput ? _outputRows[r] : r, (*m)[r], true);
+            for (size_t r = 0; r < n; ++r) fillRow(_outputRows[r], (*m)[r], true);
             _alignedSequenceMap = m;
-        } else if (!_lazy && _leavesOnlyOutput) {   // no-indel MSA: keep leaf rows only
+        } else if (!_lazy) {   // no-indel MSA: keep written rows only
             auto m = std::make_shared<SparseMSA>();
             for (size_t r : _outputRows) m->push_back(_alignedSequenceMap->at(r));
             return m;
@@ -346,19 +285,16 @@ public:
 
 private:
     SimulationContext<RngType>& _simContext;
-	size_t _numberOfSequences; // NUMBER OF SEQUENCES IN THE FINAL MSA
+	size_t _numberOfSequences; // number of simulated rows (all nodes)
     size_t _msaLength; // Length of the MSA
     std::shared_ptr<const SparseSequenceContainer> _substitutions;
 
 	std::shared_ptr<SparseMSA> _alignedSequenceMap = nullptr;
     std::shared_ptr<std::vector<uint8_t>> _perSiterateCategories = nullptr;
-    // IDs of sequences to save are accessed via _simContext->getNodesToSaveIndices()
     // Names of sequences to save are accessed via _simContext->getNodeToSaveNames()
     std::vector<size_t> _rootPositionsInMsa;
 
-    size_t _seq0NonGapSites = 0;
-    // leaves-only output mode: internal row ids of the leaves, position-id -> output column, output length
-    bool _leavesOnlyOutput = false;
+    // rows to write, position-id -> output column, output length
     std::vector<size_t> _outputRows;
     std::vector<uint32_t> _outByPos;
     size_t _outLength = 0;

@@ -219,7 +219,6 @@ EMSCRIPTEN_BINDINGS(_Sailfish) {
         .function("set_save_leaves",     &SimulationContext<SelectedRNG>::setSaveLeaves)
         .function("set_save_root",       &SimulationContext<SelectedRNG>::setSaveRoot)
         .function("set_save_all",        &SimulationContext<SelectedRNG>::setSaveAll)
-        .function("set_output_leaves_only", &SimulationContext<SelectedRNG>::setOutputLeavesOnly)
         .function("reseed",              &SimulationContext<SelectedRNG>::reseed)
         .function("set_branch_prob_cache", &SimulationContext<SelectedRNG>::setCacheBranchProbs)
         .function("get_indel_protocol",  &SimulationContext<SelectedRNG>::getProtocol, allow_raw_pointers())

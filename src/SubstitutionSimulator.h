@@ -36,7 +36,7 @@ public:
 	explicit SubstitutionSimulator(modelFactory& mFac, SimulationContext<RngType>& simContext): 
 		_tree(simContext.getTree()), 
 		_stochasticProcess(mFac.getStochasticProcess()), _alphabet(mFac.getAlphabet()), 
-		_simContextPtr(&simContext), _nodesToSave(simContext.getNodesToSave()), _idToRowInMSA(simContext.getIdToSaveIndices()),
+		_simContextPtr(&simContext), _nodesToSave(simContext.getNodesToSave()), _idToRowInMSA(simContext.getIdToRows()),
 		_saveRates(false),
 		_rateCategorySampler(mFac.getEffectiveTransitionMatrix(), mFac.getRateCategoryProbs()),
 		_rng(simContext.getRng()),
@@ -164,8 +164,7 @@ public:
 		}
 
 
-		_outputLeavesOnly = _simContextPtr->getOutputLeavesOnly();
-		if (_nodesToSave[_tree->getRoot()->id()] && (!_outputLeavesOnly || _tree->getRoot()->isLeaf())){ 
+		if (_nodesToSave[_tree->getRoot()->id()]) {
 			saveSequence(rootSequence);
 		}
 
@@ -180,7 +179,7 @@ public:
 			childSeq.setID(node->id());
 			childSeq.setName(node->name());
 			mutateSeqAlongBranch(childSeq, node->dis2father());
-			if (_nodesToSave[node->id()] && (!_outputLeavesOnly || node->isLeaf())) saveSequence(childSeq);
+			if (_nodesToSave[node->id()]) saveSequence(childSeq);
 			mutateSeqRecuresively(childSeq, node);
 		}
 	}
@@ -278,8 +277,8 @@ private:
 		const BranchTransitionProbabilities<AlphabetSize>& cachedPijt = *pijtPtr;		
 		
 		size_t actualRowInMSA = _idToRowInMSA[nodeId];
-		// Check if this is a leaf we're saving (low memory mode)
-		if (_msaPtr != nullptr && _nodesToSave[nodeId]) {
+		// every node has a row in the MSA, so gap sites are skipped
+		if (_msaPtr != nullptr) {
 			if (_blockBufRow != actualRowInMSA) { _msaPtr->fillRow(actualRowInMSA, _blockBuf); _blockBufRow = actualRowInMSA; }
 			const std::vector<int>& gapStructure = _blockBuf;
 			
@@ -365,8 +364,8 @@ private:
 		outputString += ">" + currentSequence.name() + "\n";
 		
 		// Get gap structure for this sequence
-		if (_msaPtr != nullptr && _outputLeavesOnly) {
-			// leaves-only output: characters are indexed in simulation coordinates, the layout (gaps) is in output coordinates.
+		if (_msaPtr != nullptr) {
+			// characters are indexed in simulation coordinates, the layout (gaps) is in output coordinates.
 			if (_blockBufRow != actualRowInMSA) { _msaPtr->fillRow(actualRowInMSA, _blockBuf); _blockBufRow = actualRowInMSA; }
 			_msaPtr->fillRow(actualRowInMSA, _outBuf, true);
 			_nonGapChars.clear();
@@ -379,22 +378,6 @@ private:
 			for (int blockSize : _outBuf) {
 				if (blockSize < 0) outputString.append(-blockSize, '-');
 				else { outputString.append(_nonGapChars, pos, blockSize * charLen); pos += blockSize * charLen; }
-			}
-		} else if (_msaPtr != nullptr) {
-			if (_blockBufRow != actualRowInMSA) { _msaPtr->fillRow(actualRowInMSA, _blockBuf); _blockBufRow = actualRowInMSA; }
-			const std::vector<int>& gapStructure = _blockBuf;
-			size_t site = 0;
-			for (int blockSize : gapStructure) {
-				if (blockSize < 0) {
-					// Gap block - write gaps
-					outputString += std::string(-blockSize, '-');
-					site += (-blockSize);
-				} else {
-					// Non-gap block - write sequence characters
-					for (int i = 0; i < blockSize; ++i) {
-						outputString += _charLookup[currentSequence[site++]];
-					}
-				}
 			}
 		} else {
 			for (size_t site = 0; site < currentSequence.seqLen(); ++site) {
@@ -433,7 +416,6 @@ private:
 	const alphabet* _alphabet;
 
 	const SimulationContext<RngType>* _simContextPtr;
-	bool _outputLeavesOnly = false;
 	const std::vector<bool>& _nodesToSave;
 	const std::vector<size_t>& _idToRowInMSA;
 	bool _saveRates;
@@ -457,7 +439,7 @@ private:
 
 	MSA<RngType>* _msaPtr = nullptr;
 	std::vector<int> _blockBuf; size_t _blockBufRow = SIZE_MAX;
-	std::vector<int> _outBuf; // output-coordinate row (leaves-only output, disk path)
+	std::vector<int> _outBuf; // output-coordinate row (disk path)
 	std::string _nonGapChars;
 	size_t _lengthOfCurrentSequence = 0;
 	bool _cacheBranchProbs;

@@ -20,9 +20,9 @@ public:
     SimulationContext(tree* t, size_t seed, SimulationProtocol* protocol = nullptr) 
         : _tree(t), _seed(seed), _rng(seed*PHI), 
           _nodesToSave(t->getNodesNum(), false), 
-          _idToSaveIndices(t->getNodesNum(), SIZE_MAX),
+          _idToRow(t->getNodesNum(), SIZE_MAX),
           _protocol(protocol), _categorySampler(nullptr) {
-            // By default, save leaves only
+            // By default, output leaves only
             setSaveLeaves();
           }
 
@@ -41,61 +41,27 @@ public:
 
 
     
+    // All nodes are always simulated and stored (one MSA row per node, in pre-order).
+    // The setSave* methods only choose which of those rows are written out.
     void setSaveRoot() { 
-        if (_nodesToSave[_tree->getRoot()->id()]) return; // already set
         _nodesToSave[_tree->getRoot()->id()] = true;
-        // since root is the first node it should be first in the indices and names lists
-        _nodesToSaveIndices.insert(_nodesToSaveIndices.begin(), _tree->getRoot()->id());
-        _idToSaveIndices[_tree->getRoot()->id()] = 0;
-        // shift all existing saved nodes' indices by 1
-        for (size_t nodeId = 0; nodeId < _idToSaveIndices.size(); nodeId++) {
-            if (nodeId != _tree->getRoot()->id() && _idToSaveIndices[nodeId] != SIZE_MAX) {
-                _idToSaveIndices[nodeId]++;
-            }
-        }
-        _nodeToSaveNames.insert(_nodeToSaveNames.begin(), _tree->getRoot()->name());
-        _nodeToSaveIsLeaf.insert(_nodeToSaveIsLeaf.begin(), _tree->getRoot()->isLeaf());
-        _numberOfNodesToSave++;
-
+        updateRows();
     }
 
-    void setSaveLeaves() {
-        // fill bools, indices and names
-        _numberOfNodesToSave = 0;
-        _nodesToSaveIndices.clear();
-        _nodeToSaveNames.clear();
-        _nodeToSaveIsLeaf.clear();
-        _outputLeavesOnly = false; // saving leaves only already means leaves-only output
-        setSaveLeavesRecursive(_tree->getRoot());
-    }
+    void setSaveLeaves() { selectNodes(false); }
 
-    void setSaveAll() {
-        // fill bools, indices and names
-        _numberOfNodesToSave = 0;
-        _nodesToSaveIndices.clear();
-        _nodeToSaveNames.clear();
-        _nodeToSaveIsLeaf.clear();
-        setAllNodesRecursive(_tree->getRoot());
-    }
-
-    // Save-all internally (internal nodes skip gap blocks -> faster substitutions) but output only the leaf rows.
-    // Use together with setSaveAll(); the MSA then exposes only leaf rows and drops columns that are gap in all leaves.
-    void setOutputLeavesOnly(bool v = true) { _outputLeavesOnly = v; }
-    bool getOutputLeavesOnly() const { return _outputLeavesOnly; }
-
-    // Row ids (in the saved-nodes order) of the leaves.
-    std::vector<size_t> getLeafRows() const {
-        std::vector<size_t> rows;
-        for (size_t r = 0; r < _nodeToSaveIsLeaf.size(); ++r) if (_nodeToSaveIsLeaf[r]) rows.push_back(r);
-        return rows;
-    }
+    void setSaveAll() { selectNodes(true); }
 
     const std::vector<bool>& getNodesToSave() const { return _nodesToSave; }
-    const std::vector<size_t>& getIdToSaveIndices() const { return _idToSaveIndices; }
+    // node id -> row of that node in the MSA (all nodes)
+    const std::vector<size_t>& getIdToRows() const { return _idToRow; }
 
-    size_t getNumberOfNodesToSave() const { return _numberOfNodesToSave; }
+    // MSA rows to write out
+    const std::vector<size_t>& getOutputRows() const { return _outputRows; }
 
-    const std::vector<size_t>& getNodesToSaveIndices() const { return _nodesToSaveIndices; }
+    size_t getNumberOfNodesToSave() const { return _outputRows.size(); }
+
+    // names of the written rows
     const std::vector<std::string>& getNodeToSaveNames() const { return _nodeToSaveNames; }
 
     const tree::nodeP getRootNode() const { return _tree->getRoot(); }
@@ -121,33 +87,32 @@ public:
     void setCacheBranchProbs(bool cache) { _cacheBranchProbs = cache; }
 
 private:
-    void setSaveLeavesRecursive(tree::nodeP node) {
-        if (node->isLeaf()) {
-            setNodeToSaveInfo(node);
-            return;
-        }
-        // Not a leaf - do not save
-        _nodesToSave[node->id()] = false;
-        _idToSaveIndices[node->id()] = SIZE_MAX;
-        for (auto& child : node->getSons()) {
-            setSaveLeavesRecursive(child);
-        }
+    void selectNodes(bool all) {
+        selectNodesRecursive(_tree->getRoot(), all);
+        updateRows();
     }
 
-    void setAllNodesRecursive(tree::nodeP node) {
-        setNodeToSaveInfo(node);
-        for (auto& child : node->getSons()) {
-            setAllNodesRecursive(child);
-        }
+    void selectNodesRecursive(tree::nodeP node, bool all) {
+        _nodesToSave[node->id()] = all || node->isLeaf();
+        for (auto& child : node->getSons()) selectNodesRecursive(child, all);
     }
 
-    void setNodeToSaveInfo(tree::nodeP node) {
-        _nodesToSave[node->id()] = true;
-        _idToSaveIndices[node->id()] = _numberOfNodesToSave;
-        _nodesToSaveIndices.push_back(node->id());
-        _nodeToSaveNames.push_back(node->name());
-        _nodeToSaveIsLeaf.push_back(node->isLeaf());
-        _numberOfNodesToSave++;
+    void updateRows() {
+        _outputRows.clear();
+        _nodeToSaveNames.clear();
+        size_t row = 0;
+        updateRowsRecursive(_tree->getRoot(), row);
+    }
+
+    // pre-order: the same order in which the MSA builds its rows
+    void updateRowsRecursive(tree::nodeP node, size_t& row) {
+        _idToRow[node->id()] = row;
+        if (_nodesToSave[node->id()]) {
+            _outputRows.push_back(row);
+            _nodeToSaveNames.push_back(node->name());
+        }
+        ++row;
+        for (auto& child : node->getSons()) updateRowsRecursive(child, row);
     }
 
 
@@ -156,12 +121,9 @@ private:
     size_t _seed;
     RngType _rng;
     std::vector<bool> _nodesToSave;
-    std::vector<size_t> _nodesToSaveIndices;
-    std::vector<size_t> _idToSaveIndices; // maps from node id to index in saved nodes. if a node id is not saved, its index is SIZE_MAX
+    std::vector<size_t> _idToRow;
+    std::vector<size_t> _outputRows;
     std::vector<std::string> _nodeToSaveNames;
-    std::vector<bool> _nodeToSaveIsLeaf; // parallel to _nodesToSaveIndices
-    bool _outputLeavesOnly = false;
-    size_t _numberOfNodesToSave = 0;
     SimulationProtocol* _protocol;  // Can be nullptr
     CategorySampler* _categorySampler; // Can be nullptr
     bool _cacheBranchProbs = false; 

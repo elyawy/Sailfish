@@ -31,8 +31,7 @@ class Sequence
 
 private:
     SuperSeqType* _superSequence;
-    bool _isSaveSequence;
-    bool _isLeafSequence = false;
+    bool _isOutput;  // is this node a written row
 
     CompressedSequence _sequence;
     const Sequence* _parent;
@@ -40,9 +39,8 @@ private:
 
 public:
 
-    // isLeafSeq: only pass true when leaf references should be tracked (leaves-only output mode)
-    Sequence(SuperSeqType& superSeq, bool isSaveSeq, bool isLeafSeq = false) : 
-        _superSequence(&superSeq), _isSaveSequence(isSaveSeq), _isLeafSequence(isLeafSeq) {}
+    Sequence(SuperSeqType& superSeq, bool isOutput) : 
+        _superSequence(&superSeq), _isOutput(isOutput) {}
 
 
     void initSequence() {
@@ -60,7 +58,7 @@ public:
                 _rateCategories.push_back(category);
             }
 
-            if (_isSaveSequence) _superSequence->referencePosition(superSeqIterator, _isLeafSequence);
+            if (_isOutput) _superSequence->referencePosition(superSeqIterator);
             superSeqIterator++;
         }
         appendRun(1, _superSequence->size());
@@ -113,7 +111,7 @@ public:
             }
         }
 
-        if (_isSaveSequence) _superSequence->incrementLeafNum();
+        if (_isOutput) _superSequence->incrementLeafNum();
     }
 
     SuperSeqType* getSuperSequence() {
@@ -160,9 +158,9 @@ private:
             size_t start = runs[cursor.run].first + offset;
             size_t count = std::min(length, runs[cursor.run].second - offset);
 
-            if (_isSaveSequence) {
+            if (_isOutput) {
                 for (size_t id = start; id < start + count; ++id) {
-                    _superSequence->referencePosition(_superSequence->getIteratorByPosition(id), _isLeafSequence);
+                    _superSequence->referencePosition(_superSequence->getIteratorByPosition(id));
                 }
             }
             appendRun(start, count);
@@ -189,7 +187,7 @@ private:
     void insertSites(iteratorType insertPoint, const BlockType& block, size_t& nextId) {
         const size_t firstNewId = nextId;
         for (size_t i = 0; i < block.insertion; i++) {
-            insertPoint = _superSequence->insertItemAtPosition(insertPoint, nextId, _isSaveSequence, _isLeafSequence);
+            insertPoint = _superSequence->insertItemAtPosition(insertPoint, nextId, _isOutput);
 
             if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
                 size_t category = block.rateCategories[i];

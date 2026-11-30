@@ -1,6 +1,7 @@
 """Multiple sequence alignment output"""
 
 import _Sailfish
+import sys
 
 from typing import Dict, List
 
@@ -18,11 +19,15 @@ class Msa:
         return self._msa.length()
     
     def get_simulation_length(self) -> int:
-        """Width in simulation coordinates (differs from get_length() only in leaves-only output mode)."""
+        """Width of the full simulation, including columns that are gaps in all written rows."""
         return self._msa.simulation_length()
     
     def get_root_positions_in_msa(self) -> List[int]:
-        return self._msa.get_root_positions_in_msa()
+        """Column of each root site in the written alignment.
+        Sites that appear in no written row get the maximal size_t value."""
+        column_of = {sim: out for out, sim in enumerate(self._msa.get_output_columns())}
+        missing = 2 * sys.maxsize + 1
+        return [column_of.get(position, missing) for position in self._msa.get_root_positions_in_msa()]
     
     def get_num_sequences(self) -> int:
         return self._msa.num_sequences()
@@ -40,7 +45,11 @@ class Msa:
         self._msa.write_msa(file_path)
 
     def get_per_site_rate_categories(self) -> List[int]:
-        return self._msa.get_per_site_rate_categories()
+        """Rate category of each column in the written alignment (None if not set during indel simulation)."""
+        categories = self._msa.get_per_site_rate_categories()
+        if categories is None:
+            return None
+        return [categories[column] for column in self._msa.get_output_columns()]
     
     def get_sparse_msa(self) -> Dict[str, str]:
         return self._msa.get_sparse_msa()

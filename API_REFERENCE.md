@@ -142,7 +142,7 @@ simulator.set_replacement_model(replacement_model: ReplacementModelSpec) -> None
 
 ### Sequence saving
 
-By default only leaf sequences are saved.
+All nodes are always simulated; these calls only choose which sequences are written. By default only leaf sequences are written. Columns that are gaps in all written sequences are removed.
 
 ```python
 simulator.save_root_sequence() -> None

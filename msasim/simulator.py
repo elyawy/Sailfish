@@ -21,6 +21,7 @@ class Simulator:
             simProtocol = SimProtocol.default()
         self._root_seq = ""
         self._user_rate_categories = None
+        self._output_columns = None  # written columns of the last substitution run
 
         if simProtocol._verify_sim_protocol():
             self._simProtocol = simProtocol
@@ -93,20 +94,22 @@ class Simulator:
     
     def _apply_substitutions(self, msa: Msa) -> None:
         """Run substitution simulation and fill the MSA in-place."""
-        rate_categories = msa.get_per_site_rate_categories() if self._user_rate_categories is None else self._user_rate_categories
+        self._output_columns = msa._msa.get_output_columns()
+        rate_categories = msa._msa.get_per_site_rate_categories() if self._user_rate_categories is None else self._user_rate_categories
         self._substitution_simulator.set_per_site_rate_categories(rate_categories)
         self._substitution_simulator.set_aligned_sequence_map(msa._msa)
-        substitutions = self._substitution_simulator.simulate_substitutions(msa.get_simulation_length(), self._root_seq, msa.get_root_positions_in_msa())
+        substitutions = self._substitution_simulator.simulate_substitutions(msa.get_simulation_length(), self._root_seq, msa._msa.get_root_positions_in_msa())
         msa.fill_substitutions(substitutions)
 
     def _apply_substitutions_to_disk(self, msa: Msa, output_path: pathlib.Path) -> None:
         """Simulate substitutions and write directly to disk without holding full MSA in memory."""
+        self._output_columns = msa._msa.get_output_columns()
         self._substitution_simulator.set_aligned_sequence_map(msa._msa)
         self._substitution_simulator.set_per_site_rate_categories(
-            msa.get_per_site_rate_categories() if self._user_rate_categories is None else self._user_rate_categories
+            msa._msa.get_per_site_rate_categories() if self._user_rate_categories is None else self._user_rate_categories
         )
         self._substitution_simulator.simulate_and_write_substitutions(
-            msa.get_simulation_length(), str(output_path), self._root_seq, msa.get_root_positions_in_msa()
+            msa.get_simulation_length(), str(output_path), self._root_seq, msa._msa.get_root_positions_in_msa()
         )
 
     def _simulate_root_only(self, output_path: Optional[pathlib.Path]) -> Optional[Msa]:
@@ -195,15 +198,13 @@ class Simulator:
     def get_sequences_to_save(self) -> List[bool]:
         return self._simProtocol.get_sim_context().get_nodes_to_save()
 
+    # All nodes are always simulated. These methods only choose which sequences are written.
+    # Columns that are gaps in all written sequences are removed.
     def save_root_sequence(self):
         self._simProtocol.get_sim_context().set_save_root()
 
-    def save_all_nodes_sequences(self, output_leaves_only: bool = False):
-        """Save all nodes. With output_leaves_only=True, internal nodes are still simulated with gap skipping
-        (faster), but only leaf rows are output and columns that are gap in all leaves are dropped."""
-        ctx = self._simProtocol.get_sim_context()
-        ctx.set_save_all()
-        ctx.set_output_leaves_only(output_leaves_only)
+    def save_all_nodes_sequences(self):
+        self._simProtocol.get_sim_context().set_save_all()
 
     def save_leaves_sequences(self):
         self._simProtocol.get_sim_context().set_save_leaves()
@@ -215,15 +216,25 @@ class Simulator:
         self._substitution_simulator.set_save_rates(is_save)
 
     def get_rates(self) -> List[float]:
-        return self._substitution_simulator.get_site_rates()
+        """Rate of each column in the written alignment (requires save_rates(True))."""
+        rates = self._substitution_simulator.get_site_rates()
+        if not rates:
+            return rates
+        return [rates[column] for column in self._output_columns]
 
     def get_rate_categories(self) -> List[int]:
-        return self._substitution_simulator.get_per_site_rate_categories()
+        """Rate category of each column in the written alignment."""
+        categories = self._substitution_simulator.get_per_site_rate_categories()
+        if categories is None or self._output_columns is None:
+            return categories
+        return [categories[column] for column in self._output_columns]
     
     def set_per_site_rate_categories(self, rate_categories: Optional[List[int]]) -> None:
         """Set user-defined per-site rate categories for substitution simulation.
            The categories will persist across all simulation unless changed again or set to None. 
            If not set, the categories will be generated automatically based on the substitution model.
+           The list length must equal the simulation length (Msa.get_simulation_length()). With indels this
+           can be longer than the written alignment.
         """
         self._user_rate_categories = None if rate_categories is None else _Sailfish.Uint8Vector(rate_categories)    
     
