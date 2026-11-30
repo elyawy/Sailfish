@@ -7,19 +7,12 @@
 #include <algorithm>
 #include <iostream>
 #include <vector>
-// #include <list>
-#include <numeric>
-#include <iterator>
 
 #include "SuperSequence.h"
 #include "Event.h"
 
-// TODO: retrieve the rateCategories from the Blocks following the application of the events.
-// assign the rateCategories to the column within the SuperSequence.
-
-
 struct CompressedSequence {
-    std::vector<std::pair<uint32_t, uint32_t>> runs; // (start_position, length)
+    std::vector<std::pair<uint32_t, uint32_t>> runs; // (start_id, length)
     size_t uncompressedSize = 0;
 };
 
@@ -27,9 +20,14 @@ template<typename RngType = std::mt19937_64, typename BlockTreeType = BlockTree>
 class Sequence
 {
     using SuperSeqType = SuperSequence<RngType, BlockTreeType>;
-    // using iteratorType = typename std::list<typename SuperSeqType::columnContainer>::iterator;
     using iteratorType = typename plf::list<typename SuperSeqType::columnContainer>::iterator;
-    using SequenceType = std::vector<iteratorType>;
+
+    // Position inside the parent runs. Blocks arrive in parent order, so it only moves forward.
+    // e.g. parent (1,10), delete IDs 4-5, insert 2 sites after ID 8 -> child (1,3) (6,3) (11,2) (9,2)
+    struct RunCursor {
+        size_t run = 0;       // current parent run
+        size_t runBegin = 0;  // parent sites before that run
+    };
 
 private:
     SuperSeqType* _superSequence;
@@ -47,17 +45,6 @@ public:
         _superSequence(&superSeq), _isSaveSequence(isSaveSeq), _isLeafSequence(isLeafSeq) {}
 
 
-    void appendRun(size_t start, size_t length) {
-        if (length == 0) return;
-        auto& runs = _sequence.runs;
-        if (!runs.empty() && runs.back().first + runs.back().second == start) {
-            runs.back().second += static_cast<uint32_t>(length);
-        } else {
-            runs.push_back({static_cast<uint32_t>(start), static_cast<uint32_t>(length)});
-        }
-        _sequence.uncompressedSize += length;
-    }
-
     void initSequence() {
         auto superSeqIterator = _superSequence->begin();
 
@@ -69,7 +56,6 @@ public:
             if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
                 // Sample and assign rate category to the column
                 size_t category = _superSequence->sampleRootCategory();
-                // (*superSeqIterator).rateCategory = category;
                 (*superSeqIterator).setRateCategory(category);
                 _rateCategories.push_back(category);
             }
@@ -87,7 +73,7 @@ public:
             _rateCategories.reserve(parentSeq->size());
         }
 
-        size_t randomPos = _superSequence->getRandomSequencePosition();
+        size_t nextId = _superSequence->getRandomSequencePosition();
         _parent = parentSeq;
 
         if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
@@ -100,10 +86,8 @@ public:
             _superSequence->logEventInBlockTree(ev);
         }
 
-        const auto& parentRuns = parentSeq->_sequence.runs;
-        _sequence.runs.reserve(parentRuns.size() + 2 * eventlist.size());
-        size_t run = 0;       // current parent run
-        size_t runBegin = 0;  // parent sites before that run
+        _sequence.runs.reserve(parentSeq->_sequence.runs.size() + 2 * eventlist.size());
+        RunCursor cursor;
 
         auto& blocks  = _superSequence->getBlockTree();
 
@@ -122,60 +106,11 @@ public:
                 length--;
             }
 
-            // kept sites: copy slices of the parent runs
-            for (size_t pos = position, remaining = length; remaining > 0;) {
-                while (pos >= runBegin + parentRuns[run].second) {
-                    runBegin += parentRuns[run].second;
-                    ++run;
-                }
-                size_t offset = pos - runBegin;
-                size_t start = parentRuns[run].first + offset;
-                size_t count = std::min(remaining, parentRuns[run].second - offset);
+            copyParentSites(*parentSeq, cursor, position, length);
 
-                if (_isSaveSequence) {
-                    for (size_t id = start; id < start + count; ++id) {
-                        _superSequence->referencePosition(_superSequence->getIteratorByPosition(id), _isLeafSequence);
-                    }
-                }
-                appendRun(start, count);
-                pos += count;
-                remaining -= count;
+            if (insertion > 0) {
+                insertSites(findInsertPoint(*parentSeq), *it, nextId);
             }
-
-            if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
-                _rateCategories.insert(_rateCategories.end(),
-                    parentSeq->_rateCategories.begin() + position,
-                    parentSeq->_rateCategories.begin() + position + length);
-            }
-
-            if (insertion == 0) continue;
-
-            // insert point in the SuperSequence
-            iteratorType superSeqIterator;
-            if (!_sequence.runs.empty()) {
-                const auto& [start, count] = _sequence.runs.back();
-                superSeqIterator = _superSequence->getIteratorByPosition(start + count - 1);
-                superSeqIterator++;
-            } else {
-                const Sequence* ancestor = parentSeq;
-                while (ancestor->size() == 0) ancestor = ancestor->_parent;
-                superSeqIterator = _superSequence->getIteratorByPosition(ancestor->_sequence.runs.front().first);
-            }
-
-            size_t firstNewId = randomPos;
-            for (size_t i = 0; i < insertion; i++) {
-                superSeqIterator = _superSequence->insertItemAtPosition(superSeqIterator, randomPos, _isSaveSequence, _isLeafSequence);
-
-                if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
-                    size_t category = (*it).rateCategories[i];
-                    (*superSeqIterator).setRateCategory(category);
-                    _rateCategories.push_back(category);
-                }
-
-                superSeqIterator++;
-                randomPos = _superSequence->incrementRandomSequencePosition();
-            }
-            appendRun(firstNewId, insertion);
         }
 
         if (_isSaveSequence) _superSequence->incrementLeafNum();
@@ -195,7 +130,77 @@ public:
     }
 
 
-    ~Sequence() {
+private:
+    void appendRun(size_t start, size_t length) {
+        if (length == 0) return;
+        auto& runs = _sequence.runs;
+        if (!runs.empty() && runs.back().first + runs.back().second == start) {
+            runs.back().second += static_cast<uint32_t>(length);
+        } else {
+            runs.push_back({static_cast<uint32_t>(start), static_cast<uint32_t>(length)});
+        }
+        _sequence.uncompressedSize += length;
+    }
+
+    // Append parent sites [position, position + length) to this sequence.
+    void copyParentSites(const Sequence& parent, RunCursor& cursor, size_t position, size_t length) {
+        if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
+            _rateCategories.insert(_rateCategories.end(),
+                parent._rateCategories.begin() + position,
+                parent._rateCategories.begin() + position + length);
+        }
+
+        const auto& runs = parent._sequence.runs;
+        while (length > 0) {
+            while (position >= cursor.runBegin + runs[cursor.run].second) {
+                cursor.runBegin += runs[cursor.run].second;
+                ++cursor.run;
+            }
+            size_t offset = position - cursor.runBegin;
+            size_t start = runs[cursor.run].first + offset;
+            size_t count = std::min(length, runs[cursor.run].second - offset);
+
+            if (_isSaveSequence) {
+                for (size_t id = start; id < start + count; ++id) {
+                    _superSequence->referencePosition(_superSequence->getIteratorByPosition(id), _isLeafSequence);
+                }
+            }
+            appendRun(start, count);
+            position += count;
+            length -= count;
+        }
+    }
+
+    // Where new sites go in the SuperSequence: right after the last site added so far.
+    // If there is none yet: before the first site of the nearest non-empty ancestor.
+    iteratorType findInsertPoint(const Sequence& parent) const {
+        if (!_sequence.runs.empty()) {
+            const auto& [start, count] = _sequence.runs.back();
+            auto insertPoint = _superSequence->getIteratorByPosition(start + count - 1);
+            return ++insertPoint;
+        }
+        const Sequence* ancestor = &parent;
+        while (ancestor->size() == 0) ancestor = ancestor->_parent;
+        return _superSequence->getIteratorByPosition(ancestor->_sequence.runs.front().first);
+    }
+
+    // Insert the new sites of a block before insertPoint. Their IDs are consecutive.
+    template<typename BlockType>
+    void insertSites(iteratorType insertPoint, const BlockType& block, size_t& nextId) {
+        const size_t firstNewId = nextId;
+        for (size_t i = 0; i < block.insertion; i++) {
+            insertPoint = _superSequence->insertItemAtPosition(insertPoint, nextId, _isSaveSequence, _isLeafSequence);
+
+            if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
+                size_t category = block.rateCategories[i];
+                (*insertPoint).setRateCategory(category);
+                _rateCategories.push_back(category);
+            }
+
+            insertPoint++;
+            nextId = _superSequence->incrementRandomSequencePosition();
+        }
+        appendRun(firstNewId, block.insertion);
     }
 };
 
