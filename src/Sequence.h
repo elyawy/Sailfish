@@ -3,6 +3,7 @@
 
 
 #include <stddef.h>
+#include <algorithm>
 #include <iostream>
 #include <vector>
 // #include <list>
@@ -18,7 +19,7 @@
 
 struct CompressedSequence {
     std::vector<std::pair<size_t, size_t>> runs; // (start_position, length)
-    size_t uncompressedSize;
+    size_t uncompressedSize = 0;
 };
 
 template<typename RngType = std::mt19937_64, typename BlockTreeType = BlockTree>
@@ -34,7 +35,7 @@ private:
     bool _isSaveSequence;
     bool _isLeafSequence = false;
 
-    SequenceType _sequence;
+    CompressedSequence _sequence;
     const Sequence* _parent;
     std::vector<uint8_t> _rateCategories;
 
@@ -45,18 +46,15 @@ public:
         _superSequence(&superSeq), _isSaveSequence(isSaveSeq), _isLeafSequence(isLeafSeq) {}
 
 
-    Sequence(const CompressedSequence& compressed, SuperSeqType& superSeq) 
-        : _superSequence(&superSeq), _isSaveSequence(true) {
-        
-        _sequence.reserve(compressed.uncompressedSize);
-        
-        for (const auto& [start, length] : compressed.runs) {
-            for (size_t i = 0; i < length; ++i) {
-                size_t position = start + i;
-                auto it = _superSequence->getIteratorByPosition(position);
-                _sequence.push_back(it);
-            }
+    void appendRun(size_t start, size_t length) {
+        if (length == 0) return;
+        auto& runs = _sequence.runs;
+        if (!runs.empty() && runs.back().first + runs.back().second == start) {
+            runs.back().second += length;
+        } else {
+            runs.push_back({start, length});
         }
+        _sequence.uncompressedSize += length;
     }
 
     void initSequence() {
@@ -76,54 +74,46 @@ public:
             }
 
             if (_isSaveSequence) _superSequence->referencePosition(superSeqIterator, _isLeafSequence);
-            _sequence.push_back(superSeqIterator);
             superSeqIterator++;
         }
+        appendRun(1, _superSequence->size());
     }
 
 
     void generateSequence (const EventSequence &eventlist,const Sequence *parentSeq) {
 
         if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
-            _rateCategories.reserve(parentSeq->_sequence.size());
+            _rateCategories.reserve(parentSeq->size());
         }
 
-        size_t position;
-        size_t length;
-        size_t insertion;
         size_t randomPos = _superSequence->getRandomSequencePosition();
-        _parent = (parentSeq);
+        _parent = parentSeq;
 
-
-
-        // apply events on BlockTree
-        // Initialize BlockTree with parent's rate categories
         if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
-            const std::vector<uint8_t>& parentRates = parentSeq->_rateCategories;
-            _superSequence->initBlockTree(parentSeq->_sequence.size(), parentRates);
+            _superSequence->initBlockTree(parentSeq->size(), parentSeq->_rateCategories);
         } else {
-            _superSequence->initBlockTree(parentSeq->_sequence.size());
+            _superSequence->initBlockTree(parentSeq->size());
         }
 
-        size_t insertionSum = 0;
         for (const auto& ev: eventlist) {
-            if (ev.type == INSERTION) insertionSum += ev.length;
             _superSequence->logEventInBlockTree(ev);
         }
-        _sequence.reserve(parentSeq->_sequence.size() + insertionSum);
+
+        const auto& parentRuns = parentSeq->_sequence.runs;
+        _sequence.runs.reserve(parentRuns.size() + 2 * eventlist.size());
+        size_t run = 0;       // current parent run
+        size_t runBegin = 0;  // parent sites before that run
 
         auto& blocks  = _superSequence->getBlockTree();
 
         for (auto it = blocks.begin(); it != blocks.end(); ++it) {
-            position = it.key();
-            length = (*it).length;
-            insertion = (*it).insertion;
-
+            size_t position = it.key();
+            size_t length = (*it).length;
+            size_t insertion = (*it).insertion;
 
             if (position==0 && length==1 && insertion==0) {
                 continue;
             }
-
 
             if (position!=0) {
                 position--;
@@ -131,31 +121,52 @@ public:
                 length--;
             }
 
-            for (size_t i = 0; i < length; i++) {
-                if (_isSaveSequence) {
-                    _superSequence->referencePosition(_parent->_sequence[position+i], _isLeafSequence);
-                } 
-                _sequence.push_back(_parent->_sequence[position+i]);
-                if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
-                    _rateCategories.push_back(_parent->_rateCategories[position+i]);
+            // kept sites: copy slices of the parent runs
+            for (size_t pos = position, remaining = length; remaining > 0;) {
+                while (pos >= runBegin + parentRuns[run].second) {
+                    runBegin += parentRuns[run].second;
+                    ++run;
                 }
-            }
-            while (_parent->_sequence.size() == 0) _parent = _parent->_parent;
+                size_t offset = pos - runBegin;
+                size_t start = parentRuns[run].first + offset;
+                size_t count = std::min(remaining, parentRuns[run].second - offset);
 
-            auto superSeqIterator = _parent->_sequence[position];
-            if (!_sequence.empty()) {
-                superSeqIterator = _parent->_sequence[position+length-1];
+                if (_isSaveSequence) {
+                    for (size_t id = start; id < start + count; ++id) {
+                        _superSequence->referencePosition(_superSequence->getIteratorByPosition(id), _isLeafSequence);
+                    }
+                }
+                appendRun(start, count);
+                pos += count;
+                remaining -= count;
+            }
+
+            if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
+                _rateCategories.insert(_rateCategories.end(),
+                    parentSeq->_rateCategories.begin() + position,
+                    parentSeq->_rateCategories.begin() + position + length);
+            }
+
+            if (insertion == 0) continue;
+
+            // insert point in the SuperSequence
+            iteratorType superSeqIterator;
+            if (!_sequence.runs.empty()) {
+                const auto& [start, count] = _sequence.runs.back();
+                superSeqIterator = _superSequence->getIteratorByPosition(start + count - 1);
                 superSeqIterator++;
+            } else {
+                const Sequence* ancestor = parentSeq;
+                while (ancestor->size() == 0) ancestor = ancestor->_parent;
+                superSeqIterator = _superSequence->getIteratorByPosition(ancestor->_sequence.runs.front().first);
             }
-            
 
+            size_t firstNewId = randomPos;
             for (size_t i = 0; i < insertion; i++) {
                 superSeqIterator = _superSequence->insertItemAtPosition(superSeqIterator, randomPos, _isSaveSequence, _isLeafSequence);
-                _sequence.push_back(superSeqIterator);
 
                 if constexpr (std::is_same_v<BlockTreeType, BlockTreeWithRates>) {
                     size_t category = (*it).rateCategories[i];
-                    // (*superSeqIterator).rateCategory = category;
                     (*superSeqIterator).setRateCategory(category);
                     _rateCategories.push_back(category);
                 }
@@ -163,6 +174,7 @@ public:
                 superSeqIterator++;
                 randomPos = _superSequence->incrementRandomSequencePosition();
             }
+            appendRun(firstNewId, insertion);
         }
 
         if (_isSaveSequence) _superSequence->incrementLeafNum();
@@ -173,92 +185,13 @@ public:
     }
 
 
-    typename SequenceType::iterator begin() {
-        return _sequence.begin();
+    size_t size() const {
+        return _sequence.uncompressedSize;
     }
 
-    typename SequenceType::iterator end() {
-        return _sequence.end();
+    const CompressedSequence& compressed() const {
+        return _sequence;
     }
-
-    size_t size() {
-        return _sequence.size();
-    }
-
-    iteratorType getPos(size_t pos) {
-        return _sequence[pos];
-    }
-
-
-    void printSequence() {
-        for(auto &item: _sequence) {
-            std::cout << (*item).position() << " ";
-        }
-        std::cout << "\n";
-    }
-
-    bool checkSequenceValidity() {
-        size_t maxSeqSize = _superSequence->getRandomSequencePosition();
-        for (size_t i = 1; i < maxSeqSize; i++)
-        {
-            size_t numberOfAppearances = 0;
-            for (auto j: _sequence) {
-                if (i==(*j).position()) numberOfAppearances++;
-
-            }
-            if (numberOfAppearances > 1) {
-                std::cout << "position " << i << " appears " << numberOfAppearances << " times\n";
-                return false;
-            }
-        }
-        return true;
-    }
-
-
-
-    CompressedSequence compress() const {
-        CompressedSequence result;
-        result.uncompressedSize = _sequence.size();
-        if (_sequence.empty()) return result;
-        // Pass 1: count exact number of runs (no allocation)
-        size_t runCount = 1;
-        for (size_t i = 1; i < _sequence.size(); ++i) {
-            if ((_sequence[i])->position() != (_sequence[i-1])->position() + 1) {
-                runCount++;
-            }
-        }
-        result.runs.reserve(runCount); // exactly reserve space for the number of runs
-
-        // result.runs.reserve(_sequence.size() / 10); // Reserve space assuming average run length of 10
-        size_t start = (_sequence[0])->position();
-        size_t count = 1;
-        
-        for (size_t i = 1; i < _sequence.size(); ++i) {
-            size_t currentPos = (_sequence[i])->position();
-            size_t prevPos = (_sequence[i-1])->position();
-            
-            if (currentPos == prevPos + 1) {
-                // Consecutive, extend current run
-                count++;
-            } else {
-                // Non-consecutive, save current run and start new one
-                result.runs.push_back({start, count});
-                start = currentPos;
-                count = 1;
-            }
-        }
-        
-        // Don't forget the last run
-        result.runs.push_back({start, count});
-        
-        return result;
-    }
-
-
-    void clear() {
-        _sequence.clear();
-    }
-
 
 
     ~Sequence() {

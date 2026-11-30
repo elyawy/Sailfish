@@ -75,7 +75,7 @@ public:
                              SuperSequence<RngType, BlockTreeType> &superSequence,
                              const Sequence<RngType, BlockTreeType>& parentSequence, 
                              const std::vector<bool>& nodesToSave, bool trackLeaves) {
-        if ((nodesToSave)[parrentNode.id()]) finalSequences.emplace_back(parentSequence.compress());
+        if ((nodesToSave)[parrentNode.id()]) finalSequences.emplace_back(parentSequence.compressed());
         if (parrentNode.isLeaf()) return;
 
         for (size_t i = 0; i < parrentNode.getNumberOfSons(); i++) {
