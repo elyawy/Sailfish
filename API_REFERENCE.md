@@ -9,7 +9,7 @@ Complete reference for the msasim Python API.
 - [SimProtocol](#simprotocol)
 - [Simulator](#simulator)
 - [ReplacementModelSpec](#replacementmodelspec)
-- [SiteRateModelSpec](#siteratemodespec)
+- [SiteRateModelSpec](#siteratemodelspec)
 - [Distributions](#distributions)
 - [Msa](#msa)
 - [Substitution Models](#substitution-models)
@@ -72,9 +72,9 @@ SimProtocol(
 protocol.set_sequence_size(n: int) -> None
 protocol.set_seed(seed: int) -> None
 protocol.set_insertion_rates(rate: float) -> None          # uniform across branches
-protocol.set_insertion_rates(rates: List[float]) -> None   # per-branch
+protocol.set_insertion_rates(insertion_rates=rates) -> None  # per-branch list; keyword required
 protocol.set_deletion_rates(rate: float) -> None
-protocol.set_deletion_rates(rates: List[float]) -> None
+protocol.set_deletion_rates(deletion_rates=rates) -> None    # per-branch list; keyword required
 protocol.set_insertion_length_distributions(dist: Distribution) -> None
 protocol.set_deletion_length_distributions(dist: Distribution) -> None
 protocol.set_min_sequence_size(n: int) -> None
@@ -126,7 +126,7 @@ msa = simulator()
 # Multiple replicates — returns List[Msa]
 msas = simulator.simulate(times=100)
 
-# Low-memory mode — writes to disk, returns None
+# Low-memory mode — writes to disk, returns [None]
 # Files are named {stem}_replicate_1.fasta, {stem}_replicate_2.fasta, etc.
 simulator.simulate(output_path=pathlib.Path("output.fasta"))
 # → writes output_replicate_1.fasta
@@ -156,8 +156,8 @@ simulator.get_sequences_to_save() -> List[bool]
 ```python
 simulator.save_rates(True)           # must call before simulate
 msa = simulator()
-rates = simulator.get_rates()        # List[float], one per root site
-categories = simulator.get_rate_categories()  # List[int], rate category index per site
+rates = simulator.get_rates()        # List[float], one per alignment column
+categories = simulator.get_rate_categories()  # List[int], rate category index per alignment column
 ```
 
 ### Root sequence
@@ -249,11 +249,11 @@ from msasim import ReplacementModelSpec, SiteRateModelSpec, MODEL_CODES, ALPHABE
 # JC — no parameters
 rep_model = ReplacementModelSpec(model=MODEL_CODES.NUCJC, alphabet=ALPHABET_CODES.DNA)
 
-# HKY — requires frequencies + kappa
+# HKY — requires frequencies + Tr/Tv (kappa = 2 * Tr/Tv)
 rep_model = ReplacementModelSpec(
     model=MODEL_CODES.HKY,
     alphabet=ALPHABET_CODES.DNA,
-    model_parameters=[0.25, 0.25, 0.25, 0.25, 2.0],  # freqs A/C/G/T, kappa
+    model_parameters=[0.25, 0.25, 0.25, 0.25, 2.0],  # freqs A/C/G/T, Tr/Tv (2.0 -> kappa = 4)
 )
 
 # WAG protein with gamma rate heterogeneity
@@ -323,8 +323,8 @@ The result object returned by `simulator()`.
 msa.get_length() -> int                  # alignment length (including gaps)
 msa.get_num_sequences() -> int
 msa.get_msa_row(i: int) -> str           # ">name\nsequence"
-msa.get_sparse_msa() -> List            # compact block representation
-msa.get_per_site_rate_categories() -> List[int]
+msa.get_sparse_msa() -> SparseMSA       # compact block representation
+msa.get_per_site_rate_categories() -> Optional[List[int]]  # None unless indel-aware; use simulator.get_rate_categories()
 msa.write_msa(path: str) -> None        # write FASTA to file
 msa.print_msa() -> None
 ```
@@ -338,9 +338,9 @@ msa.print_msa() -> None
 | `MODEL_CODES` | Parameters (`model_parameters`) |
 |---|---|
 | `NUCJC` | none |
-| `HKY` | `[freq_A, freq_C, freq_G, freq_T, kappa]` |
+| `HKY` | `[freq_A, freq_C, freq_G, freq_T, tr_tv]`, where kappa = 2 * `tr_tv` |
 | `GTR` | `[freq_A, freq_C, freq_G, freq_T, rate_AC, rate_AG, rate_AT, rate_CG, rate_CT, rate_GT]` |
-| `TAMURA92` | — |
+| `TAMURA92` | `[theta, kappa]`, where theta is the GC content |
 
 ### Protein (`ALPHABET_CODES.PROTEIN`)
 
@@ -439,3 +439,29 @@ mixture_model = MixtureModel(
 )
 msa = Mixture(mixture_model).simulate()
 ```
+
+#### Clade-specific models
+
+Some clades evolve under their own substitution and indel model, in a single alignment.
+
+```python
+from msasim import SimProtocol, ReplacementModelSpec, MODEL_CODES, ALPHABET_CODES
+from msasim.advanced import CladeModel, CladeSimulator
+
+protocol = SimProtocol("((A:0.3,B:0.3):0.2,(C:0.3,D:0.3):0.2);", root_seq_size=200,
+                       insertion_rate=0.01, deletion_rate=0.01, seed=1)
+base = ReplacementModelSpec(MODEL_CODES.WAG, ALPHABET_CODES.PROTEIN)
+clade = CladeModel(taxa=["A", "B"],
+                   replacement_model=ReplacementModelSpec(MODEL_CODES.LG, ALPHABET_CODES.PROTEIN),
+                   insertion_rate=0.05)  # unset indel settings are inherited
+
+msa = CladeSimulator(protocol, base, [clade]).simulate()
+```
+
+- A clade is the whole subtree below the MRCA of `taxa`. The branch leading to the MRCA uses the outer model.
+- Optional per clade: `insertion_rate`, `deletion_rate`, `insertion_dist`, `deletion_dist`.
+- Clades may be nested; the inner clade wins.
+- The `site_rate_model` is shared: all clades must use the same one as the base model.
+- Codon models are not supported.
+- The output contains all nodes, including ancestral sequences.
+- Indel settings are read when `CladeSimulator` is created.
