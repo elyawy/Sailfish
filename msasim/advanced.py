@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import pathlib
 import numpy as np
-from typing import List
+from typing import List, Optional
 import warnings
 
 import _Sailfish
@@ -12,6 +12,9 @@ from .protocol import SimProtocol
 from .msa import Msa
 from .substitutions import ReplacementModelSpec, SubstitutionModel
 from .simulator import Simulator
+from .constants import ALPHABET_CODES
+from .distributions import Distribution
+from .tree import Tree
 
 @dataclass
 class PartitionModel:
@@ -147,7 +150,7 @@ class Mixture:
             sub_simulator = current_model.build_substitution_simulator(sim_context)
             temp_msa = Msa(length, sim_context)
 
-            sequences = sub_simulator.simulate_substitutions(length, "" ,temp_msa.get_root_positions_in_msa())
+            sequences = sub_simulator.simulate_substitutions(length, "" ,temp_msa._msa.get_root_positions_in_msa())
 
             substitution_only_msas.append(sequences)
         
@@ -185,3 +188,214 @@ class Mixture:
         template_msa.fill_substitutions(_Sailfish.SparseSequenceContainer(sparse_rows))
 
         return template_msa
+
+
+_EPS = 1e-6  # length of branches outside a clade in the substitution-only runs
+
+
+@dataclass
+class CladeModel:
+    """A clade defined by its taxa, simulated under its own substitution and indel model.
+
+    Attributes:
+        taxa: leaf names. The clade is the subtree rooted at the MRCA of these taxa.
+        replacement_model: substitution model used on the branches inside the clade.
+        insertion_rate, deletion_rate, insertion_dist, deletion_dist: indel settings used on the
+            branches inside the clade. If None, inherited from the surrounding clade or indel_model.
+    """
+    taxa: List[str]
+    replacement_model: ReplacementModelSpec
+    insertion_rate: Optional[float] = None
+    deletion_rate: Optional[float] = None
+    insertion_dist: Optional[Distribution] = None
+    deletion_dist: Optional[Distribution] = None
+
+
+class _Node:
+    def __init__(self, name: str, length: float):
+        self.name = name
+        self.length = length
+        self.children: List["_Node"] = []
+        self.leaves: frozenset = frozenset()
+
+
+def _read_tree(node) -> _Node:
+    out = _Node(node.name, node.distance_to_father())
+    kids = [_read_tree(s) for s in node.sons]
+    out.children = kids
+    out.leaves = frozenset([out.name]) if not kids else frozenset().union(*(k.leaves for k in kids))
+    return out
+
+
+def _preorder(node: _Node) -> List[_Node]:
+    out = [node]
+    for c in node.children:
+        out += _preorder(c)
+    return out
+
+
+def _find_mrca(root: _Node, taxa: frozenset) -> _Node:
+    node = root
+    while True:
+        nxt = [c for c in node.children if taxa <= c.leaves]
+        if not nxt:
+            return node
+        node = nxt[0]
+
+
+def _newick(node: _Node, inside: frozenset, is_root: bool = True) -> str:
+    length = node.length if node.name in inside else _EPS
+    tail = ";" if is_root else f":{length}"
+    if not node.children:
+        return f"{node.name}{tail}"
+    return "(" + ",".join(_newick(c, inside, False) for c in node.children) + ")" + tail
+
+
+class CladeSimulator:
+    """Simulate one MSA where some clades evolve under their own substitution and indel model.
+
+    How it works
+    ------------
+    1. Simulate the whole tree once (per-branch indel settings + base model), saving all nodes.
+    2. For each clade (outer clades first):
+       - build a tree with the same topology where every branch outside the clade is ~0 long,
+       - run a substitution-only simulation on it under the clade model, using the gap structure
+         of the step-1 MSA and the clade MRCA's residues as the root,
+       - overwrite the sequences of the nodes inside the clade.
+    Inserted residues start evolving on the branch where they appear, so the result is exact
+    (also for non-stationary clade models).
+
+    Args:
+        indel_model: SimProtocol with the tree, root length, seed and the indel settings used
+            outside the clades.
+        base_model: substitution model for the part of the tree outside the clades.
+        clades: clades with their own model; each clade is the whole subtree below the MRCA of its
+            taxa (so the taxa may name only some of its leaves). Clades may be nested.
+    """
+
+    def __init__(self, indel_model: SimProtocol, base_model: ReplacementModelSpec,
+                 clades: List[CladeModel]):
+        self.indel_model = indel_model
+        self.base_model = base_model
+        self.clades = clades
+        self._root = _read_tree(indel_model.get_tree()._get_Sailfish_tree().root)
+        self._nodes = {n.name: n for n in _preorder(self._root)}
+        self._validate()
+        self._protocol = self._build_protocol()
+        self._contexts = self._build_clade_contexts()
+
+    # ------------------------------------------------------------------
+    def _validate(self) -> None:
+        if self.base_model.alphabet == ALPHABET_CODES.CODON:
+            raise NotImplementedError("clade-specific models do not support codon models yet")
+        leaves = self._root.leaves
+        self._mrcas = []
+        for clade in self.clades:
+            taxa = frozenset(clade.taxa)
+            unknown = taxa - leaves
+            if unknown:
+                raise ValueError(f"unknown taxa: {sorted(unknown)}")
+            if len(taxa) < 2:
+                raise ValueError("a clade needs at least 2 taxa")
+            if clade.replacement_model.alphabet != self.base_model.alphabet:
+                raise ValueError("clade model alphabet must match the base model alphabet")
+            if vars(clade.replacement_model.site_rate_model) != vars(self.base_model.site_rate_model):
+                raise ValueError("clade models must use the same site_rate_model as the base model "
+                                 "(site rates are shared across the whole tree)")
+            mrca = _find_mrca(self._root, taxa)
+            if mrca is self._root:
+                raise ValueError("the clade cannot be the whole tree; use the base model instead")
+            self._mrcas.append(mrca)
+        # subtrees of a tree are always nested or disjoint, so only identical clades can clash
+        for i, a in enumerate(self._mrcas):
+            for b in self._mrcas[i + 1:]:
+                if a is b:
+                    raise ValueError("two clades have the same MRCA")
+
+    # ------------------------------------------------------------------
+    def _outer_first(self) -> List[int]:
+        return sorted(range(len(self.clades)), key=lambda k: -len(self._mrcas[k].leaves))
+
+    def _build_protocol(self) -> SimProtocol:
+        """Copy of indel_model with the clade indel settings on the clade branches."""
+        base = self.indel_model
+        settings = {
+            "insertion_rate": list(base.insertion_rates),
+            "deletion_rate": list(base.deletion_rates),
+            "insertion_dist": list(base.insertion_dists),
+            "deletion_dist": list(base.deletion_dists),
+        }
+        # Sailfish numbers nodes in pre-order; branch i leads to node i + 1
+        branch_of = {n.name: i - 1 for i, n in enumerate(_preorder(self._root))}
+        for k in self._outer_first():
+            for node in _preorder(self._mrcas[k])[1:]:
+                for field, values in settings.items():
+                    value = getattr(self.clades[k], field)
+                    if value is not None:
+                        values[branch_of[node.name]] = value
+
+        # zero rates here, so that the protocol only counts as having indels if the lists do
+        protocol = SimProtocol(base.get_tree(), root_seq_size=base.get_sequence_size(),
+                               insertion_rate=0.0, deletion_rate=0.0,
+                               minimum_seq_size=base._min_seq_size, seed=base.get_seed())
+        protocol.set_insertion_rates(insertion_rates=settings["insertion_rate"])
+        protocol.set_deletion_rates(deletion_rates=settings["deletion_rate"])
+        protocol.set_insertion_length_distributions(insertion_dists=settings["insertion_dist"])
+        protocol.set_deletion_length_distributions(deletion_dists=settings["deletion_dist"])
+        return protocol
+
+    def _build_clade_contexts(self) -> List[_Sailfish.SimulationContext]:
+        """One context per clade, kept between calls so that replicates are independent."""
+        names = [n.name for n in _preorder(self._root)]
+        self._clade_trees = []  # the contexts do not keep their trees alive
+        contexts = []
+        for k, mrca in enumerate(self._mrcas):
+            inside = frozenset(n.name for n in _preorder(mrca)) - {mrca.name}
+            tree_z = Tree(_newick(self._root, inside))
+            check = [n.name for n in _preorder(_read_tree(tree_z._get_Sailfish_tree().root))]
+            assert check == names, "node names/order differ between the full and the clade tree"
+            # derived from (seed, clade), so it does not coincide with the main seed of another run
+            seed = np.random.SeedSequence([self.indel_model.get_seed(), k + 1]).generate_state(1, np.uint64)
+            context = _Sailfish.SimulationContext(tree_z._get_Sailfish_tree(), int(seed[0]))
+            context.set_save_all()
+            self._clade_trees.append(tree_z)
+            contexts.append(context)
+        return contexts
+
+    # ------------------------------------------------------------------
+    def simulate(self) -> Msa:
+        # 1. whole tree: per-branch indels + base model, all nodes saved
+        sim = Simulator(self._protocol, replacement_model=self.base_model)
+        sim.save_all_nodes_sequences()
+        msa = sim()
+        names, template = [], {}
+        for i in range(msa.get_num_sequences()):
+            name, seq = msa.get_msa_row(i).split("\n", 1)
+            names.append(name.lstrip(">"))
+            template[names[-1]] = seq
+        rows = dict(template)  # current gapped rows, updated clade by clade
+        row_of = {name: i for i, name in enumerate(names)}
+        n_columns = msa.get_simulation_length()
+        rate_categories = sim._substitution_simulator.get_per_site_rate_categories()
+
+        # 2. clades, outer first
+        for k in self._outer_first():
+            mrca, clade = self._mrcas[k], self.clades[k]
+            inside = frozenset(n.name for n in _preorder(mrca)) - {mrca.name}
+            context = self._contexts[k]
+            model = SubstitutionModel(clade.replacement_model)
+            ss = model.build_substitution_simulator(context)
+            ss.set_aligned_sequence_map(msa._msa)
+            ss.set_per_site_rate_categories(rate_categories)
+            mrca_row = rows[mrca.name]
+            positions = _Sailfish.IntVector([j for j, c in enumerate(mrca_row) if c != "-"])
+            subs = list(ss.simulate_substitutions(n_columns, mrca_row.replace("-", ""), positions))
+
+            for name in inside:  # keep the step-1 gap pattern, replace residues
+                chars = iter(subs[row_of[name]])
+                rows[name] = "".join("-" if g == "-" else next(chars) for g in template[name])
+
+        # 3. write the result back into the Msa object
+        container = _Sailfish.SparseSequenceContainer([rows[n].replace("-", "") for n in names])
+        msa.fill_substitutions(container)
+        return msa
