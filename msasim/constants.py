@@ -9,6 +9,12 @@ SITE_RATE_MODELS = _Sailfish.SiteRateModel
 
 ALPHABET_SIZES = {ALPHABET_CODES.DNA: 4, ALPHABET_CODES.PROTEIN: 20, ALPHABET_CODES.CODON: 61}
 
+# Characters allowed in a user-provided root sequence (codon roots are written as nucleotides)
+ALPHABET_CHARS = {
+    ALPHABET_CODES.DNA: frozenset("ACGT"),
+    ALPHABET_CODES.PROTEIN: frozenset("ACDEFGHIKLMNPQRSTVWY"),
+    ALPHABET_CODES.CODON: frozenset("ACGT"),
+}
 
 SIMULATION_TYPES = set([ALPHABET_CODES.DNA, ALPHABET_CODES.PROTEIN, ALPHABET_CODES.CODON])
 

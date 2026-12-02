@@ -6,7 +6,7 @@ import pathlib
 from typing import Optional, List
 from .protocol import SimProtocol
 from .msa import Msa
-from .constants import ALPHABET_CODES
+from .constants import ALPHABET_CHARS, ALPHABET_CODES
 from .substitutions import SubstitutionModel, ReplacementModelSpec
 
 
@@ -239,6 +239,16 @@ class Simulator:
         self._user_rate_categories = None if rate_categories is None else _Sailfish.Uint8Vector(rate_categories)    
     
     def set_root_sequence(self, sequence: str):
+        sequence = sequence.strip().upper()
         if self._simProtocol.get_sequence_size() != len(sequence):
             raise ValueError(f"the provided root sequence length of {len(sequence)} does not match the sequence size in the simProtocol of {self._simProtocol.get_sequence_size()}")
+        if "-" in sequence:
+            raise ValueError("the provided root sequence contains gaps ('-'), which is not allowed")
+        allowed = ALPHABET_CHARS[self._simulation_type]
+        invalid = set(sequence) - allowed
+        if invalid:
+            raise ValueError(
+                f"the provided root sequence contains invalid characters {sorted(invalid)}; "
+                f"allowed characters are {''.join(sorted(allowed))}"
+            )
         self._root_seq = sequence

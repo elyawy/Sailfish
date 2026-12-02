@@ -373,7 +373,7 @@ rep_model = ReplacementModelSpec(
 )
 ```
 
-**`NONREVERSIBLE`** — provide the full instantaneous rate matrix Q and equilibrium frequencies directly in `model_parameters`. The expected length is `alphabet_size * alphabet_size + alphabet_size` (Q matrix entries row-by-row, then frequencies):
+**`NONREVERSIBLE`** — provide the full instantaneous rate matrix Q and root frequencies (need not equal the equilibrium frequencies of Q) directly in `model_parameters`. The expected length is `alphabet_size * alphabet_size + alphabet_size` (Q matrix entries row-by-row, then frequencies):
 
 ```python
 # Example for DNA (alphabet_size=4): 4*4 + 4 = 20 values
@@ -386,7 +386,7 @@ rep_model = ReplacementModelSpec(
         0.4,  0.0,  0.1,  0.2,
         0.1,  0.3,  0.0,  0.1,
         0.2,  0.1,  0.3,  0.0,
-        # equilibrium frequencies
+        # root frequencies
         0.25, 0.25, 0.25, 0.25,
     ],
 )
